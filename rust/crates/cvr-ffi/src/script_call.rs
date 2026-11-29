@@ -670,6 +670,23 @@ pub fn static_function(class: &str, name: &str) -> Option<&'static BaseFunction>
     }
     f
 }
+/// Whether a value in place (Ptr) would go to a handle or weak handle parameter of `f`: legal for a handle's storage,
+/// but for a struct (an ItemID) its bytes would be read as a handle.
+fn ptr_to_handle(f: &BaseFunction, values: &[Value]) -> bool {
+    use red4ext_abi::rtti::RttiKind;
+    let params = f.params.as_slice();
+    let Some(mapping) = mapping_of(params, values.len()) else { return false };
+    let filled: Vec<&red4ext_abi::function::Property> = match mapping {
+        Mapping::Explicit => params.iter().filter_map(|&p| param(p)).collect(),
+        Mapping::Cet => given(params),
+    };
+    values.iter().zip(filled).any(|(v, p)| {
+        // SAFETY: the parameter's own type (types live as long as the game).
+        let Some(ty) = (unsafe { p.ty.as_ref() }) else { return false };
+        let kind = ty.kind();
+        matches!(v, Value::Ptr(_)) && (kind == RttiKind::Handle as u8 || kind == RttiKind::WeakHandle as u8)
+    })
+}
 /// Whether `values` go into `f`'s parameters by kind, as far as a value's kind tells (CET picks the overload whose
 /// parameters the arguments fit): a handle only to a handle, weak handle or script reference parameter, and no plain
 /// number or id to a handle; a value in place (Ptr, Out) to anything -- an enum or a struct id travels as an 8-byte
@@ -737,6 +754,18 @@ fn static_overloads(class: &str, name: &str) -> Vec<&'static BaseFunction> {
 /// once).
 pub fn static_function_for(class: &str, name: &str, values: &[Value]) -> Option<&'static BaseFunction> {
     let first = static_function(class, name)?;
+    // An overload that takes every value in place (Ptr) as a value in place -- not as a handle -- comes before one that
+    // would read a value's bytes as a handle: WeaponObject.IsMelee(ItemID) before IsMelee(ref<WeaponItem_Record>),
+    // whichever the script bundle's order put first (with redscript compiling other mods' scripts the record overload
+    // can come first, and the ItemID's second word was taken as the handle's reference count: a crash on every draw).
+    if by_kind() && values.iter().any(|v| matches!(v, Value::Ptr(_))) {
+        if values_fit(first, values) && !ptr_to_handle(first, values) {
+            return Some(first);
+        }
+        if let Some(g) = static_overloads(class, name).into_iter().find(|f| values_fit(f, values) && !ptr_to_handle(f, values)) {
+            return Some(g);
+        }
+    }
     if !by_kind() || values_fit(first, values) {
         return Some(first);
     }
