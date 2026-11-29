@@ -1,0 +1,85 @@
+# Builds cyberpunkvrport.dll (the plugin) on a GitHub Windows runner and uploads it as an artifact.
+# The same steps as `cargo xtask build` (rust/crates/xtask/src/release.rs): the pinned RED4ext SDK made from
+# externals/patches, the Rust build tree configured with CVR_RUST_VRIK=ON, the cyberpunkvrport_stereo target built.
+# The generator is the newest Visual Studio on the runner (xtask pins "Visual Studio 18 2026").
+name: Build cyberpunkvrport.dll
+
+on:
+  push:
+    branches: [ismelee-fix]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    env:
+      CARGO_TERM_COLOR: never
+      BUILD_DIR: build\ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Rust toolchain (rust/rust-toolchain.toml)
+        shell: pwsh
+        working-directory: rust
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal --target x86_64-pc-windows-msvc
+          "RUSTUP_TOOLCHAIN=1.93.0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          rustc +1.93.0 --version
+
+      - name: Visual Studio generator
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $ver = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          Write-Host "Visual Studio $ver"
+          $gen = if ($ver -like "18.*") { "Visual Studio 18 2026" } else { "Visual Studio 17 2022" }
+          "CVR_GENERATOR=$gen" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Generator: $gen"
+
+      - name: RED4ext SDK (pinned tree from externals/patches)
+        shell: pwsh
+        working-directory: rust
+        run: |
+          cargo xtask sdk "$env:BUILD_DIR\framework-src\RED4ext.SDK" *>&1 | Tee-Object -FilePath ..\sdk.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $PWD "$env:BUILD_DIR\framework-src\RED4ext.SDK"
+          cmake -S . -B $env:BUILD_DIR -G "$env:CVR_GENERATOR" -A x64 -DCVR_RUST_VRIK=ON "-DCVR_RED4EXT_SDK_DIR=$sdk" *>&1 | Tee-Object -FilePath configure.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build cyberpunkvrport_stereo
+        shell: pwsh
+        run: |
+          cmake --build $env:BUILD_DIR --config Release --target cyberpunkvrport_stereo -- /m /v:minimal *>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload the DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyberpunkvrport-dll
+          path: |
+            ${{ env.BUILD_DIR }}/bin/red4ext/plugins/cyberpunkvrport/Release/cyberpunkvrport.dll
+            ${{ env.BUILD_DIR }}/bin/red4ext/plugins/cyberpunkvrport/Release/cyberpunkvrport.pdb
+          if-no-files-found: error
+
+      # On failure: the errors as annotations, so they can be read through the check-runs API.
+      - name: Report errors
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($log in @("sdk.log", "configure.log", "build.log")) {
+            if (-not (Test-Path $log)) { continue }
+            $lines = Get-Content $log
+            $errs = @($lines | Select-String -Pattern "error|failed|FATAL|cannot|not found" | Select-Object -Last 60 | ForEach-Object { $_.Line })
+            $tail = @($lines | Select-Object -Last 40)
+            $text = (($errs + "----- last lines -----" + $tail) -join "`n")
+            if ($text.Length -gt 60000) { $text = $text.Substring($text.Length - 60000) }
+            $text = $text.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+            Write-Host "::error title=$log::$text"
+          }
